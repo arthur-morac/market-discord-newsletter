@@ -457,8 +457,8 @@ def call_gemini_api(prompt: str, api_key: str) -> str | None:
         return None
 
     model_candidates = [
-        "gemini-3.8-flash",
         "gemini-3.6-flash",
+        "gemini-3.8-flash",
         "gemma-4-31b-it",
         "gemma-4-26b-a4b-it",
     ]
@@ -469,56 +469,112 @@ def call_gemini_api(prompt: str, api_key: str) -> str | None:
             f"https://generativelanguage.googleapis.com/v1beta/models/"
             f"{model_name}:generateContent?key={api_key}"
         )
-        max_attempts = 2
-        attempt = 0
-        while attempt < max_attempts:
-            attempt = attempt + 1
-            try:
-                resp = requests.post(url, json=payload, timeout=45)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    candidates_list = data.get("candidates")
-                    if candidates_list:
-                        first_candidate = candidates_list[0]
-                        content_obj = first_candidate.get("content", {})
-                        parts = content_obj.get("parts", [])
-                        if parts:
-                            text = parts[0].get("text", "").strip()
-                            if text:
-                                print(f"Gemini API request succeeded with {model_name}.")
-                                return text
-                    break
-                elif resp.status_code == 429 or resp.status_code == 503:
-                    print(
-                        f"Gemini API ({model_name}) temporary HTTP {resp.status_code} "
-                        f"(attempt {attempt}/{max_attempts}): {resp.text[:200]}"
-                    )
-                    if attempt < max_attempts:
-                        time.sleep(3)
-                else:
-                    print(
-                        f"Gemini API ({model_name}) returned HTTP {resp.status_code}: "
-                        f"{resp.text[:200]}"
-                    )
-                    break
-            except Exception as e:
+        try:
+            resp = requests.post(url, json=payload, timeout=45)
+            if resp.status_code == 200:
+                data = resp.json()
+                candidates_list = data.get("candidates")
+                if candidates_list:
+                    first_candidate = candidates_list[0]
+                    content_obj = first_candidate.get("content", {})
+                    parts = content_obj.get("parts", [])
+                    if parts:
+                        text = parts[0].get("text", "").strip()
+                        if text:
+                            print(f"Gemini API request succeeded with {model_name}.")
+                            return text
+            elif resp.status_code == 429 or resp.status_code == 503:
                 print(
-                    f"Gemini API ({model_name}) error "
-                    f"(attempt {attempt}/{max_attempts}): {e}"
+                    f"Gemini API ({model_name}) temporary HTTP {resp.status_code}: "
+                    f"{resp.text[:200]}"
                 )
-                if attempt < max_attempts:
-                    time.sleep(3)
+            else:
+                print(
+                    f"Gemini API ({model_name}) returned HTTP {resp.status_code}: "
+                    f"{resp.text[:200]}"
+                )
+        except Exception as e:
+            print(f"Gemini API ({model_name}) error: {e}")
 
     return None
 
 
-def select_headlines_with_gemini(
+def parse_gemini_json_object(raw_text: str) -> dict | None:
+    """Extract and parse a JSON object from a Gemini response string."""
+    cleaned_text = raw_text.strip()
+    if cleaned_text.startswith("```"):
+        fence_lines = cleaned_text.split("\n")
+        if fence_lines[0].startswith("```"):
+            fence_lines = fence_lines[1:]
+        if fence_lines and fence_lines[-1].startswith("```"):
+            fence_lines = fence_lines[:-1]
+        cleaned_text = "\n".join(fence_lines).strip()
+
+    try:
+        parsed = json.loads(cleaned_text)
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        pass
+
+    first_brace = cleaned_text.find("{")
+    last_brace = cleaned_text.rfind("}")
+    if first_brace != -1 and last_brace > first_brace:
+        json_slice = cleaned_text[first_brace : last_brace + 1]
+        try:
+            parsed = json.loads(json_slice)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+
+    return None
+
+
+def serialize_quotes(quotes: list[QuotePerf], include_price: bool) -> list[dict]:
+    """Convert available QuotePerf items into compact dictionaries."""
+    items = []
+    for q in quotes:
+        if q.available:
+            entry = {
+                "name": q.name,
+                "day_pct": round(q.day_pct, 2),
+                "week_pct": round(q.week_pct, 2),
+            }
+            if include_price:
+                entry["price"] = round(q.price, 2)
+            items.append(entry)
+    return items
+
+
+def build_market_facts(
+    indices: list[QuotePerf],
+    tech: list[QuotePerf],
+    cac_top: list[QuotePerf],
+    cac_flop: list[QuotePerf],
+    cryptos: list[QuotePerf],
+) -> dict:
+    """Build a compact JSON-serializable summary of market performance."""
+    facts = {
+        "indices": serialize_quotes(indices, True),
+        "us_tech": serialize_quotes(tech, True),
+        "cac_top3": serialize_quotes(cac_top, False),
+        "cac_bottom3": serialize_quotes(cac_flop, False),
+        "crypto": serialize_quotes(cryptos, True),
+    }
+    return facts
+
+
+def generate_news_and_summary_with_gemini(
     tech_candidates: list[dict],
     macro_candidates: list[dict],
     cac_candidates: list[dict],
     crypto_candidates: list[dict],
+    market_facts: dict,
+    include_summary: bool,
     api_key: str,
-) -> list[dict] | None:
+) -> dict | None:
+    """Select 4 mobile-friendly headlines and optionally write the weekly brief in one API call."""
     if not api_key:
         return None
 
@@ -529,70 +585,92 @@ def select_headlines_with_gemini(
         "Crypto": crypto_candidates,
     }
 
-    prompt = (
-        "You are a financial news editor formatting headlines for a mobile Discord newsletter.\n"
-        "Given the candidate news articles below, select exactly 4 articles—one for each category in this exact order:\n"
-        "1. category: 'Nasdaq / Tech' (best article on US Big Tech, AI, semiconductors, or Nasdaq)\n"
-        "2. category: 'US Macro' (best article on the Federal Reserve, inflation, interest rates, or Wall Street broad markets)\n"
-        "3. category: 'CAC 40' (best article on the Paris stock market, French blue chips, or European economy)\n"
-        "4. category: 'Crypto' (best article on Bitcoin or cryptocurrency markets)\n\n"
-        "Selection and Title Summarization Rules:\n"
+    headline_instructions = (
+        "From the candidate news articles below, select exactly 4 articles—one for each category in this exact order:\n"
+        "1. 'Nasdaq / Tech' (best article on US Big Tech, AI, semiconductors, or Nasdaq)\n"
+        "2. 'US Macro' (best article on the Federal Reserve, inflation, interest rates, or Wall Street broad markets)\n"
+        "3. 'CAC 40' (best article on the Paris stock market, French blue chips, or European economy)\n"
+        "4. 'Crypto' (best article on Bitcoin or cryptocurrency markets)\n"
+        "Rules for selecting headlines:\n"
         "- Choose the single most market-moving, impactful headline for each category from its candidate list.\n"
-        "- You must keep the EXACT 'link' from the candidate object.\n"
-        "- CRITICAL FOR MOBILE: Re-write/summarize the 'title' into a short, punchy headline (maximum 8 to 12 words, strictly under 65 characters) so it is effortless to read on a phone.\n"
-        "- Output MUST be a valid JSON array of 4 objects with keys: 'category', 'title', 'link'.\n"
-        "- Return ONLY the raw JSON array, without any markdown formatting or commentary.\n\n"
-        f"Candidates:\n{json.dumps(pool, ensure_ascii=False)}"
+        "- Keep the EXACT 'link' from the chosen candidate object.\n"
+        "- Rewrite/summarize the 'title' into a short, punchy headline (maximum 8 to 12 words, strictly under 65 characters) for mobile.\n\n"
     )
+
+    if include_summary:
+        prompt = (
+            "You are a financial news editor and analyst preparing a mobile Discord newsletter.\n"
+            "Complete BOTH tasks below in a single JSON response:\n\n"
+            "TASK 1 - Select & Format 4 Headlines:\n"
+            f"{headline_instructions}"
+            "TASK 2 - Write Weekly Market Summary:\n"
+            "- Using ONLY the Market Data JSON below and the headlines you selected, write a crisp 3-to-4 sentence editorial summary in English focusing on the full trading week (use week_pct) across US Tech, CAC 40, and Crypto.\n"
+            "- Use a direct, factual tone and never invent any numbers.\n\n"
+            "OUTPUT FORMAT:\n"
+            "- Return ONLY a valid raw JSON object with exactly two keys: 'headlines' and 'summary'.\n"
+            "- 'headlines' must be an array of 4 objects, each with keys 'category', 'title', 'link'.\n"
+            "- 'summary' must be a single string.\n"
+            "- Do not include markdown fences or any commentary outside the JSON.\n\n"
+            f"Market Data:\n{json.dumps(market_facts, ensure_ascii=False)}\n\n"
+            f"Candidate Articles:\n{json.dumps(pool, ensure_ascii=False)}"
+        )
+    else:
+        prompt = (
+            "You are a financial news editor preparing headlines for a mobile Discord newsletter.\n\n"
+            f"{headline_instructions}"
+            "OUTPUT FORMAT:\n"
+            "- Return ONLY a valid raw JSON object with a single key: 'headlines'.\n"
+            "- 'headlines' must be an array of 4 objects, each with keys 'category', 'title', 'link'.\n"
+            "- Do not include markdown fences or any commentary outside the JSON.\n\n"
+            f"Candidate Articles:\n{json.dumps(pool, ensure_ascii=False)}"
+        )
 
     raw_text = call_gemini_api(prompt, api_key)
     if not raw_text:
         return None
 
-    try:
-        cleaned_text = raw_text.strip()
-        if cleaned_text.startswith("```"):
-            fence_lines = cleaned_text.split("\n")
-            if fence_lines[0].startswith("```"):
-                fence_lines = fence_lines[1:]
-            if fence_lines and fence_lines[-1].startswith("```"):
-                fence_lines = fence_lines[:-1]
-            cleaned_text = "\n".join(fence_lines).strip()
+    parsed = parse_gemini_json_object(raw_text)
+    if not parsed:
+        print("Error parsing combined Gemini JSON response.")
+        return None
 
-        items = json.loads(cleaned_text)
-        if isinstance(items, list) and len(items) == 4:
-            valid_items = []
-            for it in items:
-                cat = str(it.get("category", "")).strip()
-                title = str(it.get("title", "")).strip()
-                link = str(it.get("link", "")).strip()
-                if title and link:
-                    valid_items.append({"category": cat, "title": title, "link": link})
-            if len(valid_items) == 4:
-                return valid_items
-    except Exception as e:
-        print(f"Error parsing Gemini JSON headlines: {e}")
+    selected_headlines = None
+    raw_headlines = parsed.get("headlines")
+    if isinstance(raw_headlines, list) and len(raw_headlines) == 4:
+        valid_items = []
+        for it in raw_headlines:
+            if not isinstance(it, dict):
+                continue
+            cat = str(it.get("category", "")).strip()
+            title = str(it.get("title", "")).strip()
+            link = str(it.get("link", "")).strip()
+            if title and link:
+                valid_items.append({"category": cat, "title": title, "link": link})
+        if len(valid_items) == 4:
+            selected_headlines = valid_items
 
-    return None
+    summary_text = None
+    if include_summary:
+        raw_summary = parsed.get("summary")
+        if isinstance(raw_summary, str):
+            cleaned_summary = raw_summary.strip()
+            if cleaned_summary:
+                summary_text = cleaned_summary[:1000]
+
+    result = {
+        "headlines": selected_headlines,
+        "summary": summary_text,
+    }
+    return result
 
 
-def fetch_top_headlines(api_key: str = "") -> list[dict]:
-    tech_candidates = fetch_candidates_for_category("Nasdaq / Tech", limit=4)
-    macro_candidates = fetch_candidates_for_category("US Macro", limit=4)
-    cac_candidates = fetch_candidates_for_category("CAC 40", limit=4)
-    crypto_candidates = fetch_candidates_for_category("Crypto", limit=4)
-
-    if api_key:
-        gemini_result = select_headlines_with_gemini(
-            tech_candidates,
-            macro_candidates,
-            cac_candidates,
-            crypto_candidates,
-            api_key,
-        )
-        if gemini_result and len(gemini_result) == 4:
-            return gemini_result
-
+def build_fallback_headlines(
+    tech_candidates: list[dict],
+    macro_candidates: list[dict],
+    cac_candidates: list[dict],
+    crypto_candidates: list[dict],
+) -> list[dict]:
+    """Return the first candidate headline for each category when Gemini is unavailable."""
     first_tech = tech_candidates[0]
     first_macro = macro_candidates[0]
     first_cac = cac_candidates[0]
@@ -686,60 +764,6 @@ def format_headlines_field(items: list[dict], limit: int = 1024) -> str:
     return "\n".join(lines)
 
 
-def maybe_generate_ai_summary(
-    indices: list[QuotePerf],
-    tech: list[QuotePerf],
-    cac_top: list[QuotePerf],
-    cac_flop: list[QuotePerf],
-    cryptos: list[QuotePerf],
-    headlines: list[str],
-) -> str | None:
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if not api_key:
-        return None
-
-    facts = {
-        "indices": [
-            {"name": q.name, "price": round(q.price, 2), "week_pct": round(q.week_pct, 2)}
-            for q in indices
-            if q.available
-        ],
-        "us_tech": [
-            {"name": q.name, "price": round(q.price, 2), "week_pct": round(q.week_pct, 2)}
-            for q in tech
-            if q.available
-        ],
-        "cac_top3": [
-            {"name": q.name, "week_pct": round(q.week_pct, 2)}
-            for q in cac_top
-            if q.available
-        ],
-        "cac_bottom3": [
-            {"name": q.name, "week_pct": round(q.week_pct, 2)}
-            for q in cac_flop
-            if q.available
-        ],
-        "crypto": [
-            {"name": q.name, "price": round(q.price, 2), "week_pct": round(q.week_pct, 2)}
-            for q in cryptos
-            if q.available
-        ],
-        "headlines": headlines,
-    }
-
-    prompt = (
-        "You are a concise financial analyst. Using ONLY the JSON data below, write a crisp "
-        "3-to-4 sentence editorial summary in English covering the market day across US Tech, CAC 40, "
-        "and Crypto. Direct, factual tone; never invent any numbers.\n\n"
-        f"{json.dumps(facts, ensure_ascii=False)}"
-    )
-
-    text = call_gemini_api(prompt, api_key)
-    if text:
-        return text[:1000]
-    return None
-
-
 def truncate_field(lines: Iterable[str], limit: int = 1024) -> str:
     out = []
     total = 0
@@ -803,17 +827,43 @@ def build_discord_payload() -> dict:
         bottom_three = available_cac[-3:]
         cac_flop3 = list(reversed(bottom_three))
 
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    headline_items = fetch_top_headlines(api_key=api_key)
-    headline_titles = []
-    for it in headline_items:
-        cat_name = it.get("category", "")
-        t_text = it.get("title", "")
-        headline_titles.append(f"{cat_name}: {t_text}")
+    tech_candidates = fetch_candidates_for_category("Nasdaq / Tech", limit=4)
+    macro_candidates = fetch_candidates_for_category("US Macro", limit=4)
+    cac_candidates = fetch_candidates_for_category("CAC 40", limit=4)
+    crypto_candidates = fetch_candidates_for_category("Crypto", limit=4)
 
-    ai_summary = maybe_generate_ai_summary(
-        indices, tech_sorted, cac_top3, cac_flop3, cryptos, headline_titles
+    headline_items = build_fallback_headlines(
+        tech_candidates,
+        macro_candidates,
+        cac_candidates,
+        crypto_candidates,
     )
+    ai_summary = None
+
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if api_key:
+        market_facts = {}
+        if is_friday:
+            market_facts = build_market_facts(
+                indices, tech_sorted, cac_top3, cac_flop3, cryptos
+            )
+        gemini_result = generate_news_and_summary_with_gemini(
+            tech_candidates,
+            macro_candidates,
+            cac_candidates,
+            crypto_candidates,
+            market_facts,
+            is_friday,
+            api_key,
+        )
+        if gemini_result:
+            gemini_headlines = gemini_result.get("headlines")
+            if gemini_headlines:
+                headline_items = gemini_headlines
+            if is_friday:
+                gemini_summary = gemini_result.get("summary")
+                if gemini_summary:
+                    ai_summary = gemini_summary
 
     idx_map = {}
     for q in indices:

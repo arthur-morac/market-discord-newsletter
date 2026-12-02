@@ -13,7 +13,7 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Iterable
 from urllib.parse import quote_plus
 from zoneinfo import ZoneInfo
@@ -165,11 +165,74 @@ def fmt_price(price: float, currency: str) -> str:
     return f"{currency}{price:,.3f}"
 
 
+def get_target_market_date() -> date:
+    now_sf = datetime.now(SF_TZ)
+    env_date = os.getenv("MARKET_DATE", "").strip()
+    if env_date:
+        try:
+            parsed_dt = datetime.strptime(env_date, "%Y-%m-%d")
+            return parsed_dt.date()
+        except ValueError:
+            pass
+    return now_sf.date()
+
+
+def build_quote_perf(
+    sym: str,
+    name: str,
+    closes,
+    monday_this_week: date,
+    market_date: date,
+    is_crypto: bool,
+    currency: str,
+) -> QuotePerf | None:
+    if not is_crypto:
+        filtered = closes[closes.index.date <= market_date]
+        if len(filtered) >= 2:
+            closes = filtered
+
+    if len(closes) < 2:
+        return None
+
+    last_price = float(closes.iloc[-1])
+    prev_day_price = float(closes.iloc[-2])
+    day_ratio = last_price / prev_day_price
+    day_pct = (day_ratio - 1.0) * 100.0
+
+    if is_crypto:
+        idx = -8
+        if len(closes) < 8:
+            idx = 0
+        week_base = float(closes.iloc[idx])
+    else:
+        prior_week = closes[closes.index.date < monday_this_week]
+        if not prior_week.empty:
+            week_base = float(prior_week.iloc[-1])
+        else:
+            idx = -6
+            if len(closes) < 6:
+                idx = 0
+            week_base = float(closes.iloc[idx])
+
+    week_ratio = last_price / week_base
+    week_pct = (week_ratio - 1.0) * 100.0
+    return QuotePerf(
+        symbol=sym,
+        name=name,
+        price=last_price,
+        day_pct=day_pct,
+        week_pct=week_pct,
+        currency=currency,
+        available=True,
+    )
+
+
 def fetch_quotes(
     symbols: list[tuple[str, str]],
     *,
     is_crypto: bool = False,
     currency: str = "$",
+    market_date: date | None = None,
 ) -> list[QuotePerf]:
     tickers = []
     name_map = {}
@@ -198,9 +261,10 @@ def fetch_quotes(
     if len(tickers) == 1:
         single_ticker = True
 
-    now_sf = datetime.now(SF_TZ).date()
-    weekday_number = now_sf.weekday()
-    monday_this_week = now_sf - timedelta(days=weekday_number)
+    if market_date is None:
+        market_date = get_target_market_date()
+    weekday_number = market_date.weekday()
+    monday_this_week = market_date - timedelta(days=weekday_number)
 
     if not raw.empty:
         for sym in tickers:
@@ -209,42 +273,18 @@ def fetch_quotes(
                 if not single_ticker:
                     df = raw[sym]
                 closes = df["Close"].dropna()
-                if len(closes) < 2:
-                    continue
-
-                last_price = float(closes.iloc[-1])
-                prev_day_price = float(closes.iloc[-2])
-                day_ratio = last_price / prev_day_price
-                day_pct = (day_ratio - 1.0) * 100.0
-
-                if is_crypto:
-                    idx = -8
-                    if len(closes) < 8:
-                        idx = 0
-                    week_base = float(closes.iloc[idx])
-                else:
-                    prior_week = closes[closes.index.date < monday_this_week]
-                    if not prior_week.empty:
-                        week_base = float(prior_week.iloc[-1])
-                    else:
-                        idx = -6
-                        if len(closes) < 6:
-                            idx = 0
-                        week_base = float(closes.iloc[idx])
-
-                week_ratio = last_price / week_base
-                week_pct = (week_ratio - 1.0) * 100.0
                 quote_name = name_map[sym]
-                perf = QuotePerf(
-                    symbol=sym,
-                    name=quote_name,
-                    price=last_price,
-                    day_pct=day_pct,
-                    week_pct=week_pct,
-                    currency=currency,
-                    available=True,
+                perf = build_quote_perf(
+                    sym,
+                    quote_name,
+                    closes,
+                    monday_this_week,
+                    market_date,
+                    is_crypto,
+                    currency,
                 )
-                results.append(perf)
+                if perf is not None:
+                    results.append(perf)
             except Exception:
                 continue
 
@@ -266,38 +306,16 @@ def fetch_quotes(
                     threads=False,
                 )
                 closes = single_raw["Close"].dropna()
-                if len(closes) >= 2:
-                    last_price = float(closes.iloc[-1])
-                    prev_day_price = float(closes.iloc[-2])
-                    day_ratio = last_price / prev_day_price
-                    day_pct = (day_ratio - 1.0) * 100.0
-
-                    if is_crypto:
-                        idx = -8
-                        if len(closes) < 8:
-                            idx = 0
-                        week_base = float(closes.iloc[idx])
-                    else:
-                        prior_week = closes[closes.index.date < monday_this_week]
-                        if not prior_week.empty:
-                            week_base = float(prior_week.iloc[-1])
-                        else:
-                            idx = -6
-                            if len(closes) < 6:
-                                idx = 0
-                            week_base = float(closes.iloc[idx])
-
-                    week_ratio = last_price / week_base
-                    week_pct = (week_ratio - 1.0) * 100.0
-                    perf = QuotePerf(
-                        symbol=sym,
-                        name=name,
-                        price=last_price,
-                        day_pct=day_pct,
-                        week_pct=week_pct,
-                        currency=currency,
-                        available=True,
-                    )
+                perf = build_quote_perf(
+                    sym,
+                    name,
+                    closes,
+                    monday_this_week,
+                    market_date,
+                    is_crypto,
+                    currency,
+                )
+                if perf is not None:
                     results.append(perf)
                     found_symbols.add(sym)
             except Exception:
@@ -784,18 +802,19 @@ def truncate_field(lines: Iterable[str], limit: int = 1024) -> str:
 def build_discord_payload() -> dict:
     now_sf = datetime.now(SF_TZ)
     now_paris = now_sf.astimezone(PARIS_TZ)
-    day_of_week = now_sf.weekday()
+    market_date = get_target_market_date()
+    day_of_week = market_date.weekday()
     is_friday = False
     if day_of_week == 4 or day_of_week == 5 or day_of_week == 6:
         is_friday = True
 
-    indices = fetch_quotes(INDICES, currency="pts")
-    tech = fetch_quotes(US_TECH_GIANTS, currency="$")
+    indices = fetch_quotes(INDICES, currency="pts", market_date=market_date)
+    tech = fetch_quotes(US_TECH_GIANTS, currency="$", market_date=market_date)
     cac_pairs = []
     for sym, name in CAC40_TICKERS.items():
         cac_pairs.append((sym, name))
-    cac_stocks = fetch_quotes(cac_pairs, currency="€")
-    cryptos = fetch_quotes(CRYPTOS, is_crypto=True, currency="$")
+    cac_stocks = fetch_quotes(cac_pairs, currency="€", market_date=market_date)
+    cryptos = fetch_quotes(CRYPTOS, is_crypto=True, currency="$", market_date=market_date)
 
     available_tech = []
     for q in tech:
@@ -1007,7 +1026,7 @@ def build_discord_payload() -> dict:
             if len(val) <= 1022:
                 field["value"] = val + "\n\u200b"
 
-    date_str = now_sf.strftime("%Y-%m-%d")
+    date_str = market_date.strftime("%Y-%m-%d")
     embed_title = f"📈 Market & Crypto Brief — {date_str}"
     if is_friday:
         embed_title = f"📈 Weekly Market & Crypto Brief — {date_str}"

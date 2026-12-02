@@ -3,9 +3,9 @@ name: Market & Crypto Discord Newsletter
 on:
   schedule:
     # Nasdaq closes at 13:00 PT (San Francisco).
-    # Spread retries from 13:17 PT to 23:17 PT (Mon-Fri PT) across PDT (UTC-7) and PST (UTC-8).
-    # Off-peak minutes (:17, :43) avoid top-of-hour GitHub Actions queue congestion.
-    - cron: "17,43 20,21,22,23 * * 1-5"
+    # Trigger only strictly after 13:00 PT year-round (21:00 UTC = 13:00 PST / 14:00 PDT)
+    # so morning runs (00:00-12:59 PT) are unambiguously delayed runs from the previous market day.
+    - cron: "7,37 21,22,23 * * 1-5"
     - cron: "17 0,2,4,6 * * 2-6"
   workflow_dispatch:
     inputs:
@@ -32,6 +32,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           SF_DATE=$(TZ="America/Los_Angeles" date +%Y-%m-%d)
+          SF_YESTERDAY=$(TZ="America/Los_Angeles" date -d "$SF_DATE - 1 day" +%Y-%m-%d)
           SF_HOUR=$(TZ="America/Los_Angeles" date +%H | sed 's/^0//')
           SF_HOUR=${SF_HOUR:-0}
           SF_DOW=$(TZ="America/Los_Angeles" date +%u)
@@ -41,47 +42,52 @@ jobs:
           echo "San Francisco hour: $SF_HOUR"
           echo "San Francisco day of week (1=Mon..7=Sun): $SF_DOW"
 
+          # Determine which Nasdaq market session (Mon-Fri PT) this run belongs to
+          if [ "$SF_DOW" -ge 2 ] && [ "$SF_DOW" -le 6 ] && [ "$SF_HOUR" -lt 13 ]; then
+            MARKET_DATE="$SF_YESTERDAY"
+          else
+            MARKET_DATE="$SF_DATE"
+          fi
+          echo "market_date=$MARKET_DATE" >> "$GITHUB_OUTPUT"
+
           # 1. Handle manual triggers
           if [ "${{ github.event_name }}" != "schedule" ]; then
             if [ "${{ inputs.force }}" = "true" ]; then
-              echo "Manual trigger with force=true: proceeding."
+              echo "Manual trigger with force=true: proceeding for $MARKET_DATE."
               echo "should_run=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
-            TAG_CHECK=$(git ls-remote --tags "$REPO_URL" "refs/tags/sent-$SF_DATE" 2>/dev/null || true)
-            if echo "$TAG_CHECK" | grep -q "sent-$SF_DATE"; then
-              echo "Newsletter for $SF_DATE already sent today! Skipping (use force=true to override)."
+            TAG_CHECK=$(git ls-remote --tags "$REPO_URL" "refs/tags/sent-$MARKET_DATE" 2>/dev/null || true)
+            if echo "$TAG_CHECK" | grep -q "sent-$MARKET_DATE"; then
+              echo "Newsletter for $MARKET_DATE already sent! Skipping (use force=true to override)."
               echo "should_run=false" >> "$GITHUB_OUTPUT"
               exit 0
             fi
-            echo "Manual trigger detected: proceeding."
+            echo "Manual trigger detected: proceeding for $MARKET_DATE."
             echo "should_run=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          # 2. Only run on weekdays in San Francisco time (Mon-Fri)
-          if [ "$SF_DOW" -gt 5 ]; then
-            echo "Skipping: weekend in San Francisco (day $SF_DOW)."
+          # 2. Allow Mon-Fri >= 13:00 PT (same day) and Tue-Sat < 13:00 PT (delayed overnight run)
+          if [ "$SF_DOW" -le 5 ] && [ "$SF_HOUR" -ge 13 ]; then
+            echo "Market closed today ($MARKET_DATE): checking idempotency."
+          elif [ "$SF_DOW" -ge 2 ] && [ "$SF_DOW" -le 6 ] && [ "$SF_HOUR" -lt 13 ]; then
+            echo "Delayed schedule run detected before 13:00 PT: targeting previous market day $MARKET_DATE."
+          else
+            echo "Skipping: outside market session window (day $SF_DOW, hour $SF_HOUR PT)."
             echo "should_run=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          # 3. Never run before Nasdaq close (13:00 PT)
-          if [ "$SF_HOUR" -lt 13 ]; then
-            echo "Skipping: market not closed yet (< 13:00 PT)."
+          # 3. Idempotency check via Git tag (prevents duplicates across all retries)
+          TAG_CHECK=$(git ls-remote --tags "$REPO_URL" "refs/tags/sent-$MARKET_DATE" 2>/dev/null || true)
+          if echo "$TAG_CHECK" | grep -q "sent-$MARKET_DATE"; then
+            echo "Newsletter for $MARKET_DATE already sent! Skipping to avoid duplicate."
             echo "should_run=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          # 4. Idempotency check via Git tag (prevents duplicates across all retries)
-          TAG_CHECK=$(git ls-remote --tags "$REPO_URL" "refs/tags/sent-$SF_DATE" 2>/dev/null || true)
-          if echo "$TAG_CHECK" | grep -q "sent-$SF_DATE"; then
-            echo "Newsletter for $SF_DATE already sent today! Skipping to avoid duplicate."
-            echo "should_run=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          echo "Validation passed: sending newsletter for $SF_DATE."
+          echo "Validation passed: sending newsletter for $MARKET_DATE."
           echo "should_run=true" >> "$GITHUB_OUTPUT"
 
       - name: Checkout repository
@@ -107,16 +113,17 @@ jobs:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           DISCORD_USER_ID: ${{ secrets.DISCORD_USER_ID }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          MARKET_DATE: ${{ steps.check_run.outputs.market_date }}
         run: python src/newsletter.py
 
       - name: Record successful send via Git tag
         if: steps.check_run.outputs.should_run == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MARKET_DATE: ${{ steps.check_run.outputs.market_date }}
         run: |
-          SF_DATE=$(TZ="America/Los_Angeles" date +%Y-%m-%d)
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git tag -f "sent-$SF_DATE"
-          git push origin "sent-$SF_DATE" --force
-          echo "Successfully tagged sent-$SF_DATE on origin"
+          git tag -f "sent-$MARKET_DATE"
+          git push origin "sent-$MARKET_DATE" --force
+          echo "Successfully tagged sent-$MARKET_DATE on origin"
